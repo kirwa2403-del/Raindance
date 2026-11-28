@@ -1,0 +1,202 @@
+from flask import Flask, render_template, request, redirect, url_for, flash, jsonify
+from flask_login import LoginManager, login_user, logout_user, login_required, current_user
+from config import Config
+from models import db, User, Transaction
+from functools import wraps
+
+app = Flask(__name__)
+app.config.from_object(Config)
+db.init_app(app)
+
+login_manager = LoginManager(app)
+login_manager.login_view = "login"
+
+@login_manager.user_loader
+def load_user(uid):
+    return User.query.get(int(uid))
+
+
+def admin_required(f):
+    @wraps(f)
+    @login_required
+    def wrapper(*args, **kwargs):
+        if not current_user.is_admin:
+            flash("Admin access required.", "error")
+            return redirect(url_for("dashboard"))
+        return f(*args, **kwargs)
+    return wrapper
+
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/register", methods=["GET", "POST"])
+def register():
+    if request.method == "POST":
+        email = request.form["email"].strip().lower()
+        pw = request.form["password"]
+        if User.query.filter_by(email=email).first():
+            flash("Email already registered.", "error")
+            return redirect(url_for("register"))
+        u = User(email=email)
+        u.set_password(pw)
+        db.session.add(u)
+        db.session.commit()
+        login_user(u)
+        return redirect(url_for("dashboard"))
+    return render_template("login.html", mode="register")
+
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        email = request.form["email"].strip().lower()
+        pw = request.form["password"]
+        u = User.query.filter_by(email=email).first()
+        if u and u.check_password(pw):
+            login_user(u)
+            return redirect(url_for("admin") if u.is_admin else url_for("dashboard"))
+        flash("Invalid credentials.", "error")
+    return render_template("login.html", mode="login")
+
+
+@app.route("/logout")
+@login_required
+def logout():
+    logout_user()
+    return redirect(url_for("index"))
+
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    txs = Transaction.query.filter_by(user_id=current_user.id)\
+                           .order_by(Transaction.created_at.desc()).limit(20).all()
+    return render_template("dashboard.html", user=current_user, txs=txs,
+                           min_deposit=Config.MIN_DEPOSIT)
+
+
+@app.route("/api/deposit", methods=["POST"])
+@login_required
+def deposit():
+    """In production, wire this to a real payment gateway (Stripe, M-Pesa, etc.)
+    and only credit balance after webhook confirmation. Never trust client amount."""
+    data = request.get_json() or {}
+    try:
+        amount = float(data.get("amount", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid amount"}), 400
+
+    if amount < Config.MIN_DEPOSIT:
+        return jsonify({"error": f"Minimum deposit is ${Config.MIN_DEPOSIT:.2f}"}), 400
+    if amount > 10000:
+        return jsonify({"error": "Max single deposit is $10,000"}), 400
+
+    # TODO: integrate real payment processor here.
+    # For now this is a *simulated* deposit.
+    current_user.balance += amount
+    db.session.add(Transaction(user_id=current_user.id, type="deposit",
+                               amount=amount, status="completed",
+                               note="Simulated deposit"))
+    db.session.commit()
+    return jsonify({"ok": True, "balance": current_user.balance})
+
+
+@app.route("/api/request-withdrawal", methods=["POST"])
+@login_required
+def request_withdrawal():
+    """User can REQUEST a withdrawal. Admin must approve.
+    This is standard for regulated platforms."""
+    data = request.get_json() or {}
+    try:
+        amount = float(data.get("amount", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid amount"}), 400
+
+    if amount <= 0 or amount > current_user.balance:
+        return jsonify({"error": "Insufficient balance"}), 400
+
+    # Freeze the funds
+    current_user.balance -= amount
+    db.session.add(Transaction(user_id=current_user.id, type="withdrawal_request",
+                               amount=amount, status="pending",
+                               note="Awaiting admin approval"))
+    db.session.commit()
+    return jsonify({"ok": True, "balance": current_user.balance})
+
+
+# ============ ADMIN ROUTES ============
+
+@app.route("/admin")
+@admin_required
+def admin():
+    pending = Transaction.query.filter_by(type="withdrawal_request", status="pending")\
+                               .order_by(Transaction.created_at.asc()).all()
+    users = User.query.order_by(User.created_at.desc()).all()
+    # The admin number is NEVER rendered in the template.
+    return render_template("admin.html", pending=pending, users=users)
+
+
+@app.route("/admin/approve-withdrawal/<int:tx_id>", methods=["POST"])
+@admin_required
+def approve_withdrawal(tx_id):
+    tx = Transaction.query.get_or_404(tx_id)
+    if tx.type != "withdrawal_request" or tx.status != "pending":
+        return jsonify({"error": "Invalid transaction"}), 400
+
+    tx.status = "completed"
+    tx.note = "Approved by admin"
+
+    # Record admin's outbound payment (to ADMIN_WITHDRAW_NUMBER — never shown to client)
+    db.session.add(Transaction(
+        user_id=tx.user_id,
+        type="admin_withdrawal",
+        amount=tx.amount,
+        status="completed",
+        note=f"Paid to admin destination {Config.ADMIN_WITHDRAW_NUMBER[-4:].rjust(len(Config.ADMIN_WITHDRAW_NUMBER), '*')}"
+    ))
+    db.session.commit()
+    return redirect(url_for("admin"))
+
+
+@app.route("/admin/reject-withdrawal/<int:tx_id>", methods=["POST"])
+@admin_required
+def reject_withdrawal(tx_id):
+    tx = Transaction.query.get_or_404(tx_id)
+    if tx.type != "withdrawal_request" or tx.status != "pending":
+        return jsonify({"error": "Invalid transaction"}), 400
+    tx.status = "rejected"
+    tx.note = "Rejected by admin"
+    # Refund the user
+    tx.user.balance += tx.amount
+    db.session.commit()
+    return redirect(url_for("admin"))
+
+
+@app.cli.command("init-db")
+def init_db():
+    db.create_all()
+    print("DB ready.")
+
+
+@app.cli.command("make-admin")
+def make_admin():
+    import getpass
+    email = input("Admin email: ").strip().lower()
+    pw = getpass.getpass("Admin password: ")
+    u = User.query.filter_by(email=email).first()
+    if not u:
+        u = User(email=email)
+        u.set_password(pw)
+        db.session.add(u)
+    u.is_admin = True
+    db.session.commit()
+    print(f"{email} is now admin.")
+
+
+if __name__ == "__main__":
+    with app.app_context():
+        db.create_all()
+    app.run(debug=True)
